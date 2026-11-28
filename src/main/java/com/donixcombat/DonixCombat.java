@@ -32,7 +32,7 @@ import org.bukkit.projectiles.ProjectileSource;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scoreboard.Scoreboard;
 import org.bukkit.scoreboard.Team;
-import org.bukkit.scheduler.BukkitTask;
+import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
 import org.bukkit.configuration.file.YamlConfiguration;
 
 import java.io.File;
@@ -47,7 +47,7 @@ public final class DonixCombat extends JavaPlugin implements Listener {
     private final Set<String> safeRegions = new HashSet<>();
     private Object regionHook;
     private java.lang.reflect.Method regionCheck;
-    private BukkitTask ticker;
+    private ScheduledTask ticker;
     private YamlConfiguration mainSettings, combatSettings, safezoneSettings, commandsSettings, messagesSettings;
     private boolean featureEnabled;
     private long combatMillis;
@@ -57,7 +57,7 @@ public final class DonixCombat extends JavaPlugin implements Listener {
         loadSettings();
         initializeWorldGuardHook();
         Bukkit.getPluginManager().registerEvents(this, this);
-        ticker = Bukkit.getScheduler().runTaskTimer(this, this::tickCombat, 0L, 20L);
+        ticker = Bukkit.getGlobalRegionScheduler().runAtFixedRate(this, task -> tickCombat(), 1L, 20L);
         getLogger().info("DonixCombat v" + getDescription().getVersion() + (featureEnabled ? " enabled." : " loaded but disabled in config.yml."));
     }
 
@@ -87,7 +87,7 @@ public final class DonixCombat extends JavaPlugin implements Listener {
         }
         if (!featureEnabled) {
             combatUntil.clear();
-            for (Player player : Bukkit.getOnlinePlayers()) player.sendActionBar("");
+            for (Player player : Bukkit.getOnlinePlayers()) runForEntity(player, () -> player.sendActionBar(""));
         }
     }
 
@@ -125,14 +125,17 @@ public final class DonixCombat extends JavaPlugin implements Listener {
                 && combatUntil.get(player.getUniqueId()) > now;
         combatUntil.put(player.getUniqueId(), now + combatMillis);
 
-        if (combatSettings.getBoolean("disable-flight", true)) {
-            if (player.isFlying()) player.setFlying(false);
-            if (player.getAllowFlight()) player.setAllowFlight(false);
-        }
-        if (!alreadyTagged) {
-            String message = messagesSettings.getString("combat-start", "&cYou are now in combat for &f%time% seconds&c!");
-            player.sendMessage(color(message.replace("%time%", String.valueOf(combatMillis / 1000L))));
-        }
+        runForEntity(player, () -> {
+            if (!player.isOnline() || player.isDead()) return;
+            if (combatSettings.getBoolean("disable-flight", true)) {
+                if (player.isFlying()) player.setFlying(false);
+                if (player.getAllowFlight()) player.setAllowFlight(false);
+            }
+            if (!alreadyTagged) {
+                String message = messagesSettings.getString("combat-start", "&cYou are now in combat for &f%time% seconds&c!");
+                player.sendMessage(color(message.replace("%time%", String.valueOf(combatMillis / 1000L))));
+            }
+        });
     }
 
     private void tagPair(Player first, Player second) {
@@ -166,19 +169,24 @@ public final class DonixCombat extends JavaPlugin implements Listener {
     private void tickCombat() {
         if (!featureEnabled) return;
         long now = System.currentTimeMillis();
-        for (Player player : Bukkit.getOnlinePlayers()) {
-            Long until = combatUntil.get(player.getUniqueId());
+        for (UUID uuid : combatUntil.keySet()) {
+            Player player = Bukkit.getPlayer(uuid);
+            if (player == null) continue;
+            Long until = combatUntil.get(uuid);
             if (until == null) continue;
             long remaining = until - now;
             if (remaining <= 0) {
-                combatUntil.remove(player.getUniqueId());
-                player.sendMessage(color(messagesSettings.getString("combat-end", "&aYou are no longer in combat.")));
-                player.sendActionBar("");
+                combatUntil.remove(uuid);
+                runForEntity(player, () -> {
+                    player.sendMessage(color(messagesSettings.getString("combat-end", "&aYou are no longer in combat.")));
+                    player.sendActionBar("");
+                });
                 continue;
             }
             long seconds = (remaining + 999L) / 1000L;
             String bar = combatSettings.getString("actionbar", "&cCombat &7» &f%time%s");
-            player.sendActionBar(color(bar.replace("%time%", String.valueOf(seconds))));
+            String message = color(bar.replace("%time%", String.valueOf(seconds)));
+            runForEntity(player, () -> player.sendActionBar(message));
         }
         long expiry = now - 5000L;
         crystalAttackers.entrySet().removeIf(entry -> entry.getValue().timestamp < expiry);
@@ -226,7 +234,7 @@ public final class DonixCombat extends JavaPlugin implements Listener {
         LocationKey key = LocationKey.of(crystal.getLocation());
         // Entity damage events for the explosion are processed around this event. Keep
         // the owner stamp briefly so those events can pair the owner with actual victims.
-        Bukkit.getScheduler().runTaskLater(this, () -> crystalAttackers.remove(key), 2L);
+        Bukkit.getGlobalRegionScheduler().runDelayed(this, task -> crystalAttackers.remove(key), 2L);
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -324,13 +332,18 @@ public final class DonixCombat extends JavaPlugin implements Listener {
             Location blockLocation = new Location(attemptedTo.getWorld(), x, baseY + offset, z);
             player.sendBlockChange(blockLocation, glass.createBlockData());
         }
-        Bukkit.getScheduler().runTaskLater(this, () -> {
+        player.getScheduler().runDelayed(this, task -> {
             if (!player.isOnline() || player.getWorld() != attemptedTo.getWorld()) return;
             for (int offset = 0; offset < height; offset++) {
                 Location blockLocation = new Location(attemptedTo.getWorld(), x, baseY + offset, z);
                 player.sendBlockChange(blockLocation, blockLocation.getBlock().getBlockData());
             }
-        }, durationTicks);
+        }, null, durationTicks);
+    }
+
+    private void runForEntity(Player player, Runnable action) {
+        if (player == null) return;
+        player.getScheduler().run(this, task -> action.run(), null);
     }
 
     private void initializeWorldGuardHook() {
@@ -376,20 +389,20 @@ public final class DonixCombat extends JavaPlugin implements Listener {
         // Clear now and again on the next tick to cover damage-monitor ordering.
         combatUntil.remove(player.getUniqueId());
         player.sendActionBar("");
-        Bukkit.getScheduler().runTask(this, () -> {
+        player.getScheduler().run(this, task -> {
             combatUntil.remove(player.getUniqueId());
             if (player.isOnline()) player.sendActionBar("");
-        });
+        }, null);
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onRespawn(PlayerRespawnEvent event) {
         Player player = event.getPlayer();
         combatUntil.remove(player.getUniqueId());
-        Bukkit.getScheduler().runTask(this, () -> {
+        player.getScheduler().run(this, task -> {
             combatUntil.remove(player.getUniqueId());
             if (player.isOnline()) player.sendActionBar("");
-        });
+        }, null);
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
