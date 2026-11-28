@@ -30,6 +30,8 @@ import org.bukkit.event.block.Action;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.projectiles.ProjectileSource;
 import org.bukkit.plugin.java.JavaPlugin;
+import org.bukkit.scoreboard.Scoreboard;
+import org.bukkit.scoreboard.Team;
 import org.bukkit.scheduler.BukkitTask;
 import org.bukkit.configuration.file.YamlConfiguration;
 
@@ -135,8 +137,30 @@ public final class DonixCombat extends JavaPlugin implements Listener {
 
     private void tagPair(Player first, Player second) {
         if (first == null || second == null || first.equals(second)) return;
+        // Friendly-fire hits between members of the same Bukkit scoreboard team
+        // must never create or refresh combat tags.
+        if (areTeammates(first, second)) return;
         tag(first);
         tag(second);
+    }
+
+    private boolean areTeammates(Player first, Player second) {
+        if (first == null || second == null) return false;
+        Set<Scoreboard> scoreboards = new HashSet<>();
+        scoreboards.add(Bukkit.getScoreboardManager().getMainScoreboard());
+        scoreboards.add(first.getScoreboard());
+        scoreboards.add(second.getScoreboard());
+
+        for (Scoreboard scoreboard : scoreboards) {
+            if (scoreboard == null) continue;
+            Team firstTeam = scoreboard.getEntryTeam(first.getName());
+            Team secondTeam = scoreboard.getEntryTeam(second.getName());
+            if (firstTeam != null && secondTeam != null
+                    && firstTeam.getName().equalsIgnoreCase(secondTeam.getName())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void tickCombat() {
@@ -229,6 +253,7 @@ public final class DonixCombat extends JavaPlugin implements Listener {
         boolean hitAnotherPlayer = false;
         for (Entity entity : center.getWorld().getNearbyEntities(center, radius, radius, radius)) {
             if (entity instanceof Player victim && !victim.equals(attacker)
+                    && !areTeammates(attacker, victim)
                     && victim.getLocation().distanceSquared(center) <= squared) {
                 tag(victim);
                 hitAnotherPlayer = true;
