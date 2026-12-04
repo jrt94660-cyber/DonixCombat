@@ -24,6 +24,7 @@ import org.bukkit.event.entity.EntityExplodeEvent;
 import org.bukkit.event.player.PlayerCommandPreprocessEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.player.PlayerMoveEvent;
+import org.bukkit.event.player.PlayerGameModeChangeEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.player.PlayerToggleFlightEvent;
 import org.bukkit.event.block.Action;
@@ -118,8 +119,13 @@ public final class DonixCombat extends JavaPlugin implements Listener {
         return true;
     }
 
+    private boolean isCombatExempt(Player player) {
+        return player == null || player.getGameMode() == org.bukkit.GameMode.CREATIVE
+                || player.getGameMode() == org.bukkit.GameMode.SPECTATOR;
+    }
+
     private void tag(Player player) {
-        if (!featureEnabled || !player.isOnline() || player.isDead()) return;
+        if (!featureEnabled || !player.isOnline() || player.isDead() || isCombatExempt(player)) return;
         long now = System.currentTimeMillis();
         boolean alreadyTagged = combatUntil.containsKey(player.getUniqueId())
                 && combatUntil.get(player.getUniqueId()) > now;
@@ -139,7 +145,8 @@ public final class DonixCombat extends JavaPlugin implements Listener {
     }
 
     private void tagPair(Player first, Player second) {
-        if (first == null || second == null || first.equals(second)) return;
+        if (first == null || second == null || first.equals(second)
+                || isCombatExempt(first) || isCombatExempt(second)) return;
         // Friendly-fire hits between members of the same Bukkit scoreboard team
         // must never create or refresh combat tags.
         if (areTeammates(first, second)) return;
@@ -256,12 +263,12 @@ public final class DonixCombat extends JavaPlugin implements Listener {
     }
 
     private void tagExplosionPlayers(Player attacker, Location center, double radius) {
-        if (attacker == null || !attacker.isOnline() || center.getWorld() == null) return;
+        if (attacker == null || !attacker.isOnline() || isCombatExempt(attacker) || center.getWorld() == null) return;
         double squared = radius * radius;
         boolean hitAnotherPlayer = false;
         for (Entity entity : center.getWorld().getNearbyEntities(center, radius, radius, radius)) {
             if (entity instanceof Player victim && !victim.equals(attacker)
-                    && !areTeammates(attacker, victim)
+                    && !isCombatExempt(victim) && !areTeammates(attacker, victim)
                     && victim.getLocation().distanceSquared(center) <= squared) {
                 tag(victim);
                 hitAnotherPlayer = true;
@@ -377,10 +384,26 @@ public final class DonixCombat extends JavaPlugin implements Listener {
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onFlightToggle(PlayerToggleFlightEvent event) {
-        if (!featureEnabled) return;
+        if (!featureEnabled || isCombatExempt(event.getPlayer())) return;
         if (!event.isFlying() || !isInCombat(event.getPlayer())) return;
         event.setCancelled(true);
         if (event.getPlayer().isFlying()) event.getPlayer().setFlying(false);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onGameModeChange(PlayerGameModeChangeEvent event) {
+        Player player = event.getPlayer();
+        if (event.getNewGameMode() != org.bukkit.GameMode.CREATIVE
+                && event.getNewGameMode() != org.bukkit.GameMode.SPECTATOR) return;
+        combatUntil.remove(player.getUniqueId());
+        player.getScheduler().run(this, task -> {
+            combatUntil.remove(player.getUniqueId());
+            if (!player.isOnline()) return;
+            player.sendActionBar("");
+            if (event.getNewGameMode() == org.bukkit.GameMode.CREATIVE) {
+                player.setAllowFlight(true);
+            }
+        }, null);
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
